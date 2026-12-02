@@ -709,7 +709,7 @@ let h='<div class="hero"><div class="eyebrow">JE SUIS REEL AZUR LANE DATABASE</d
   const oc=String((r[10]||[])[3]||'ОС').trim(),mt=String((r[10]||[])[5]||'Meta').trim();
   const dOC=String((r[16]||[])[3]||'').trim(),dMT=String((r[16]||[])[5]||'').trim();
   const lbl=String(cl[0]||'Актуальный ивент').trim().replace(/:$/,'');
-  const card=(t,k,d)=>{const url=k==='oc'?'https://azurlane.koumakan.jp/wiki/Operation_Siren#Arbiter':k==='meta'?'https://azurlane.koumakan.jp/wiki/META_Showdown':'';const tag=url?'a':'div',attrs=url?' event-link" href="'+url+'" target="_blank" rel="noopener noreferrer"':'"';return '<'+tag+' class="evc'+attrs+'><div class="evh"><b>'+esc(t)+'</b>'+(d?'<span>Осталось дней: '+esc(d)+'</span>':'')+'</div>'+slotH('cover',k==='oc'?'medium':k,{band:1,h:200})+'</'+tag+'>'};
+  const card=(t,k,d)=>{const url=k==='oc'?'https://azurlane.koumakan.jp/wiki/Operation_Siren#Arbiter':k==='meta'?'https://azurlane.koumakan.jp/wiki/META_Showdown':'';const tag=url?'a':'div',attrs=url?' event-link" href="'+url+'" target="_blank" rel="noopener noreferrer"':'"';return '<'+tag+' class="evc'+attrs+'><div class="evh"><b>'+esc(t)+'</b>'+(d?'<span>Осталось дней: '+esc(d)+'</span>':'')+'</div>'+slotH('cover',k==='oc'?'heavy':k,{band:1,h:200})+'</'+tag+'>'};
   const discordCell=r.flat().map(x=>String(x).trim()).find(x=>/^\[Discord\]\(https?:\/\/[^\s)]+\)$/i.test(x));
   const socials='<div class="cover-links">'+(discordCell?cell(discordCell):'')+'<a href="https://www.youtube.com/@OLEXIRje" target="_blank" rel="noopener noreferrer">Youtube</a></div>';
   h+='<div class="sh"><div><div class="eyebrow">ТЕКУЩИЕ СОБЫТИЯ</div></div></div>'+
