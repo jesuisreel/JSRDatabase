@@ -1,23 +1,33 @@
-"""Refresh the Azur Lane EN patch image and maintenance heading from X."""
+"""Refresh the Azur Lane EN patch image and maintenance heading without an X token."""
 
 import argparse
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import html
 from io import BytesIO
 import json
-import os
 from pathlib import Path
 import re
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
+from xml.etree import ElementTree
 
 from PIL import Image
 
 
 ACCOUNT = "AzurLane_EN"
-SEARCH = "https://api.x.com/2/tweets/search/recent"
+STATUS = "https://api.fxtwitter.com/2/status/{post_id}"
+FEEDS = (
+    f"https://fxtwitter.com/{ACCOUNT}/feed.xml?count=50",
+    f"https://fixupx.com/{ACCOUNT}/feed.xml?count=50",
+)
 ROOT = Path(__file__).resolve().parents[2]
+MAX_FEED_BYTES = 16 * 1024 * 1024
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
+IMAGE_HOSTS = {"pbs.twimg.com", "pbs.fxtwitter.com"}
+USER_AGENT = "JSRDatabase-patch-sync/2.0 (GitHub Actions)"
 Image.MAX_IMAGE_PIXELS = 30_000_000
 MAINTENANCE = re.compile(
     r"\bHeadquarters will carry out maintenance on\s+"
@@ -26,11 +36,106 @@ MAINTENANCE = re.compile(
     r"(?P<period>[AP])\.?\s*M\.?\s*\(UTC\s*[-−](?P<offset>[78])\)",
     re.IGNORECASE,
 )
+HIGHLIGHTS = re.compile(r"\bHighlights of the upcoming version\b", re.IGNORECASE)
 SECTION = re.compile(r'^    name: "Патчноут",\r?\n(?P<body>.*?)^    \],', re.M | re.S)
 HEADING = re.compile(
     r'"Maintenance Notice [–-] (\d{1,2})/(\d{1,2}), [^"\r\n]+"'
 )
 STATE = re.compile(r"// 32 \| X patch: ([0-9]+) (\d{4}-\d{2}-\d{2})(?=\r?$)", re.M)
+FEED_ERRORS = (OSError, ValueError, ElementTree.ParseError)
+
+
+@dataclass(frozen=True)
+class FeedItem:
+    post_id: int
+    text: str
+    enclosure: str | None
+    created_at: datetime | None
+
+
+def collapse_text(value):
+    return " ".join((value or "").split())
+
+
+def plain_text(raw):
+    text = html.unescape(raw or "")
+    text = re.sub(r"<[^>]+>", " ", text)
+    return collapse_text(html.unescape(text))
+
+
+def parse_timestamp(value):
+    if not value:
+        return None
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            result = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+    if result.tzinfo is None:
+        result = result.replace(tzinfo=timezone.utc)
+    return result
+
+
+def parse_feed(payload):
+    root = ElementTree.fromstring(payload)
+    for item in root.findall(".//item"):
+        link = item.findtext("link") or item.findtext("guid") or ""
+        found = re.search(r"/status/([0-9]+)", link)
+        if not found:
+            continue
+        text = plain_text(
+            (item.findtext("title") or "") + " " + (item.findtext("description") or "")
+        )
+        enclosure_node = item.find("enclosure")
+        enclosure = enclosure_node.get("url") if enclosure_node is not None else None
+        yield FeedItem(
+            post_id=int(found[1]),
+            text=text,
+            enclosure=enclosure,
+            created_at=parse_timestamp(item.findtext("pubDate")),
+        )
+
+
+def fetch_bytes(url, limit, timeout, accept):
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
+    with urlopen(request, timeout=timeout) as response:
+        content = response.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError(f"Response from {urlsplit(url).netloc} exceeds {limit} bytes.")
+    return content
+
+
+def recent_posts():
+    errors = []
+    for url in FEEDS:
+        try:
+            payload = fetch_bytes(url, MAX_FEED_BYTES, 30, "application/rss+xml, application/xml")
+            items = list(parse_feed(payload))
+            if items:
+                return sorted(items, key=lambda item: item.post_id, reverse=True)
+            errors.append(f"{urlsplit(url).netloc}: empty feed")
+        except FEED_ERRORS as error:
+            errors.append(f"{urlsplit(url).netloc}: {describe_error(error)}")
+    raise RuntimeError("Could not load the public X feed. " + "; ".join(errors))
+
+
+def describe_error(error):
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    return str(error) or type(error).__name__
+
+
+def fetch_status(post_id):
+    url = STATUS.format(post_id=post_id)
+    payload = json.loads(fetch_bytes(url, 4 * 1024 * 1024, 30, "application/json"))
+    if payload.get("code", 200) != 200:
+        raise ValueError(f"FxTwitter returned code {payload.get('code')} for post {post_id}.")
+    status = payload.get("status") or payload.get("tweet")
+    if not isinstance(status, dict) or status.get("type") not in (None, "status"):
+        return None
+    return status
 
 
 def nearby_date(reference, month, day):
@@ -43,55 +148,42 @@ def nearby_date(reference, month, day):
     return min(options, key=lambda value: abs(value - reference)) if options else None
 
 
-def search_x(token):
-    params = {
-        "query": f'from:{ACCOUNT} "carry out maintenance" has:images -is:retweet -is:reply',
-        "max_results": 10,
-        "tweet.fields": "attachments,created_at,note_tweet",
-        "expansions": "attachments.media_keys",
-        "media.fields": "type,url,width,height",
-    }
-    request = Request(f"{SEARCH}?{urlencode(params)}", headers={"Authorization": f"Bearer {token}"})
-    try:
-        with urlopen(request, timeout=30) as response:
-            return json.load(response)
-    except HTTPError as error:
-        hints = {
-            401: "Check that X_BEARER_TOKEN contains a valid X app Bearer Token.",
-            402: "Check the app's X API credit balance and spending limit.",
-            403: "Check that the X app has access to Recent Search.",
-            429: "Check the app's X API rate limits and retry later.",
-        }
-        hint = hints.get(error.code, "Check the X API status and retry later.")
-        raise SystemExit(f"X Recent Search failed (HTTP {error.code}). {hint}") from None
-
-
-def candidates(payload):
-    photos = {item["media_key"]: item for item in payload.get("includes", {}).get("media", [])}
-    for post in sorted(payload.get("data", []), key=lambda item: int(item["id"]), reverse=True):
-        text = (post.get("note_tweet") or {}).get("text") or post["text"]
-        text = " ".join(text.split())
-        match = MAINTENANCE.search(text)
-        if not match or not re.search(r"\bHighlights of the upcoming version\b", text, re.I):
-            continue
-        month, day, hour, minute = (int(match[key]) for key in ("month", "day", "hour", "minute"))
-        if not 1 <= hour <= 12 or not 0 <= minute <= 59:
-            continue
-        offset = int(match["offset"])
-        post_time = datetime.fromisoformat(post["created_at"])
-        local_day = post_time.astimezone(timezone(timedelta(hours=-offset))).date()
-        maintenance_day = nearby_date(local_day, month, day)
-        if maintenance_day is None or not -2 <= (maintenance_day - local_day).days <= 7:
-            continue
-        media = [photos.get(key) for key in post.get("attachments", {}).get("media_keys", [])]
-        photo = [item for item in media if item and item.get("type") == "photo" and item.get("url")
-                 and 0 < item.get("width", 0) < item.get("height", 0)]
-        if len(photo) != 1:
-            raise ValueError(f'Post {post["id"]} needs review: expected exactly one portrait photo.')
-        period = match["period"].upper()
-        clock = f"{hour}:{minute:02}" if minute else str(hour)
-        title = f"Maintenance Notice – {month}/{day:02}, {clock} {period}.M (UTC-{offset})"
-        yield int(post["id"]), maintenance_day, title, photo[0]["url"]
+def candidate_from_status(status):
+    author = (status.get("author") or {}).get("screen_name")
+    if not author or author.casefold() != ACCOUNT.casefold():
+        return None
+    text = collapse_text(status.get("text"))
+    match = MAINTENANCE.search(text)
+    if not match or not HIGHLIGHTS.search(text):
+        return None
+    month, day, hour, minute = (int(match[key]) for key in ("month", "day", "hour", "minute"))
+    if not 1 <= hour <= 12 or not 0 <= minute <= 59:
+        return None
+    created_timestamp = status.get("created_timestamp")
+    post_time = (
+        datetime.fromtimestamp(created_timestamp, timezone.utc)
+        if isinstance(created_timestamp, (int, float))
+        else parse_timestamp(status.get("created_at"))
+    )
+    if post_time is None:
+        raise ValueError("Could not determine the publication time of the X post.")
+    offset = int(match["offset"])
+    local_day = post_time.astimezone(timezone(timedelta(hours=-offset))).date()
+    maintenance_day = nearby_date(local_day, month, day)
+    if maintenance_day is None or not -2 <= (maintenance_day - local_day).days <= 7:
+        return None
+    photos = [
+        photo for photo in (status.get("media") or {}).get("photos", [])
+        if photo.get("type") == "photo" and photo.get("url")
+        and 0 < photo.get("width", 0) < photo.get("height", 0)
+    ]
+    if len(photos) != 1:
+        raise ValueError(f'Post {status.get("id")} needs review: expected exactly one portrait photo.')
+    photo = photos[0]
+    period = match["period"].upper()
+    clock = f"{hour}:{minute:02}" if minute else str(hour)
+    title = f"Maintenance Notice – {month}/{day:02}, {clock} {period}.M (UTC-{offset})"
+    return int(status["id"]), maintenance_day, title, photo["url"]
 
 
 def update_data(original, candidate, today):
@@ -124,13 +216,12 @@ def update_data(original, candidate, today):
 
 def download_photo(url):
     parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.netloc != "pbs.twimg.com" or not parsed.path.startswith("/media/"):
+    if parsed.scheme != "https" or parsed.netloc not in IMAGE_HOSTS or not parsed.path.startswith("/media/"):
         raise ValueError("Unexpected X photo URL.")
     query = dict(parse_qsl(parsed.query))
     query["name"] = "orig"
     original_url = urlunsplit(parsed._replace(query=urlencode(query), fragment=""))
-    with urlopen(original_url, timeout=45) as response:
-        return response.read(MAX_IMAGE_BYTES + 1)
+    return fetch_bytes(original_url, MAX_IMAGE_BYTES, 45, "image/jpeg, image/png, image/webp")
 
 
 def as_webp(content):
@@ -145,19 +236,31 @@ def as_webp(content):
         return output.getvalue()
 
 
+def find_latest_patch():
+    for item in recent_posts():
+        if "carry out maintenance" not in item.text.casefold():
+            continue
+        try:
+            status = fetch_status(item.post_id)
+        except FEED_ERRORS as error:
+            raise RuntimeError(
+                f"Could not inspect matching X post {item.post_id}: {describe_error(error)}"
+            ) from error
+        if status is None:
+            continue
+        candidate = candidate_from_status(status)
+        if candidate:
+            return candidate
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preview", action="store_true")
     args = parser.parse_args()
-    token = os.getenv("X_BEARER_TOKEN")
-    if not token:
-        if os.getenv("GITHUB_EVENT_NAME") == "schedule":
-            print("Skipping scheduled sync until repository secret X_BEARER_TOKEN is configured.")
-            return
-        raise SystemExit("Set the X_BEARER_TOKEN secret to enable patch sync.")
-    latest = next(candidates(search_x(token)), None)
+    latest = find_latest_patch()
     if latest is None:
-        print("No recent matching patch post found.")
+        print("No recent matching patch post found in the public feed.")
         return
     path = ROOT / "data.js"
     original = path.read_bytes().decode("utf-8")

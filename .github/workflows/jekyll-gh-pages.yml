@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Deploy the site, preview an X patch, or update from X and deploy
+        description: Deploy the site, preview the public X feed, or update and deploy
         type: choice
         default: deploy
         options:
@@ -47,9 +47,8 @@ jobs:
           python-version: "3.12"
       - name: Install WebP encoder
         run: python -m pip install Pillow==13.0.0
-      - name: Find and validate the patch from X
+      - name: Find and validate the patch from the public X feed
         env:
-          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
           PATCH_MODE: ${{ inputs.mode }}
         run: |
           if [ "$PATCH_MODE" = preview ]; then
